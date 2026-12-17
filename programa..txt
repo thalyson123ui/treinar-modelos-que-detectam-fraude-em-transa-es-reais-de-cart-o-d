@@ -1,0 +1,232 @@
+Célula 1: Instalação e Importação de Bibliotecas
+Python
+# Descomente a linha abaixo se precisar instalar os pacotes (ex: Google Colab)
+# !pip install pandas numpy matplotlib seaborn scikit-learn imbalanced-learn xgboost shap
+
+import warnings
+warnings.filterwarnings('ignore')
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import RobustScaler
+from sklearn.metrics import (
+    classification_report,
+    confusion_matrix,
+    precision_recall_curve,
+    average_precision_score,
+    f1_score,
+    recall_score,
+    precision_score
+)
+
+# Tratamento de desbalanceamento (usando Pipeline do imblearn para evitar data leakage)
+from imblearn.over_sampling import SMOTE
+from imblearn.pipeline import Pipeline as ImbPipeline
+
+# Modelos
+from sklearn.linear_model import LogisticRegression
+from sklearn.ensemble import RandomForestClassifier
+from xgboost import XGBClassifier
+
+# Explicabilidade
+import shap
+
+# Configuração visual
+sns.set_theme(style="whitegrid")
+plt.rcParams["figure.figsize"] = (10, 5)
+Célula 2: Carregamento e Análise Exploratória (EDA)
+Python
+# Ajuste o caminho se o arquivo estiver em outra pasta
+df = pd.read_csv('creditcard.csv')
+
+print(f"Formato do dataset: {df.shape[0]:,} linhas x {df.shape[1]} colunas")
+print(f"Valores ausentes: {df.isnull().sum().sum()}")
+
+# Verificando o desbalanceamento da variável alvo (Class)
+contagem = df['Class'].value_counts()
+percentual = df['Class'].value_counts(normalize=True) * 100
+
+print("\nDistribuição da variável Class:")
+for classe in [0, 1]:
+    nome = "Normal" if classe == 0 else "Fraude"
+    print(f"  {classe} ({nome}): {contagem[classe]:,} ({percentual[classe]:.3f}%)")
+
+# Comparando o valor (Amount) entre transações normais e fraudulentas
+print("\nResumo de 'Amount' por Classe:")
+print(df.groupby('Class')['Amount'].describe()[['mean', '50%', 'max', 'std']])
+
+# Visualização
+fig, axes = plt.subplots(1, 2, figsize=(14, 4))
+
+sns.countplot(x='Class', data=df, ax=axes[0], palette=['#2b5c8f', '#d9534f'])
+axes[0].set_title('Desbalanceamento das Classes (Escala Linear)')
+axes[0].set_xticklabels(['Normal (0)', 'Fraude (1)'])
+
+sns.boxplot(x='Class', y='Amount', data=df[df['Amount'] < 1000], ax=axes[1], palette=['#2b5c8f', '#d9534f'])
+axes[1].set_title('Distribuição de Amount < 1000 por Classe')
+axes[1].set_xticklabels(['Normal (0)', 'Fraude (1)'])
+
+plt.tight_layout()
+plt.show()
+Célula 3: Divisão Treino/Teste e Pré-processamento
+Ponto crítico: O RobustScaler e o SMOTE nunca devem ser aplicados no conjunto de teste. O teste deve manter a distribuição real (0,17% de fraudes) para que a avaliação seja honesta. As variáveis V1 a V28 já saem do PCA escaladas, então apenas Time e Amount precisam de escala. Usamos RobustScaler porque Amount tem muitos outliers.
+
+Python
+X = df.drop('Class', axis=1)
+y = df['Class']
+
+# Divisão estratificada para manter a proporção exata de fraudes no treino e no teste
+X_train, X_test, y_train, y_test = train_test_split(
+    X, y, test_size=0.2, random_state=42, stratify=y
+)
+
+# Aplicando RobustScaler apenas em 'Time' e 'Amount' (fit no treino, transform no teste)
+scaler = RobustScaler()
+X_train = X_train.copy()
+X_test = X_test.copy()
+
+X_train[['Time', 'Amount']] = scaler.fit_transform(X_train[['Time', 'Amount']])
+X_test[['Time', 'Amount']] = scaler.transform(X_test[['Time', 'Amount']])
+
+print(f"Treino: {X_train.shape[0]:,} transações ({y_train.sum()} fraudes)")
+print(f"Teste:  {X_test.shape[0]:,} transações ({y_test.sum()} fraudes)")
+Célula 4: Treinamento e Comparação de Modelos
+Vamos comparar três abordagens diferentes para lidar com o desbalanceamento:
+
+Regressão Logística com class_weight='balanced' (penaliza mais os erros na classe de fraude).
+
+Random Forest com SMOTE embutido no pipeline (gera fraudes sintéticas apenas dentro do treino).
+
+XGBoost com scale_pos_weight (calculado pela razão entre normais e fraudes).
+
+Python
+razao_desbalanceamento = (y_train == 0).sum() / (y_train == 1).sum()
+
+modelos = {
+    "Logistic Regression (Balanced)": LogisticRegression(
+        class_weight='balanced', max_iter=1000, random_state=42
+    ),
+    "Random Forest (SMOTE)": ImbPipeline([
+        ('smote', SMOTE(sampling_strategy=0.2, random_state=42)), # eleva fraudes para 20% da classe majoritária
+        ('rf', RandomForestClassifier(
+            n_estimators=100, max_depth=12, n_jobs=-1, random_state=42
+        ))
+    ]),
+    "XGBoost (Weighted)": XGBClassifier(
+        scale_pos_weight=razao_desbalanceamento,
+        n_estimators=200,
+        max_depth=5,
+        learning_rate=0.1,
+        eval_metric='aucpr',
+        random_state=42,
+        n_jobs=-1
+    )
+}
+
+resultados = []
+probabilidades = {}
+predicoes = {}
+
+for nome, modelo in modelos.items():
+    print(f"Treinando {nome}...")
+    modelo.fit(X_train, y_train)
+    
+    y_pred = modelo.predict(X_test)
+    y_proba = modelo.predict_proba(X_test)[:, 1]
+    
+    predicoes[nome] = y_pred
+    probabilidades[nome] = y_proba
+    
+    resultados.append({
+        "Modelo": nome,
+        "Precision (Fraude)": precision_score(y_test, y_pred),
+        "Recall (Fraude)": recall_score(y_test, y_pred),
+        "F1-Score (Fraude)": f1_score(y_test, y_pred),
+        "PR-AUC": average_precision_score(y_test, y_proba)
+    })
+
+df_resultados = pd.DataFrame(resultados).sort_values(by="PR-AUC", ascending=False)
+print("\n=== Comparação de Modelos (Classe Fraude) ===")
+display(df_resultados.style.format({
+    "Precision (Fraude)": "{:.4f}",
+    "Recall (Fraude)": "{:.4f}",
+    "F1-Score (Fraude)": "{:.4f}",
+    "PR-AUC": "{:.4f}"
+}))
+Célula 5: Curva Precision-Recall e Matrizes de Confusão
+Para bases desbalanceadas, a Curva Precision-Recall é muito mais informativa que a curva ROC.
+
+Python
+fig, axes = plt.subplots(1, 2, figsize=(15, 5))
+
+# 1. Curva Precision-Recall
+for nome, y_proba in probabilidades.items():
+    precision, recall, _ = precision_recall_curve(y_test, y_proba)
+    ap = average_precision_score(y_test, y_proba)
+    axes[0].plot(recall, precision, lw=2, label=f"{nome} (AP = {ap:.3f})")
+
+axes[0].set_title('Curva Precision-Recall')
+axes[0].set_xlabel('Recall (Fraudes encontradas)')
+axes[0].set_ylabel('Precision (Acertos ao alertar fraude)')
+axes[0].legend(loc='lower left')
+
+# 2. Matriz de Confusão do melhor modelo
+melhor_modelo_nome = df_resultados.iloc[0]["Modelo"]
+cm = confusion_matrix(y_test, predicoes[melhor_modelo_nome])
+
+sns.heatmap(cm, annot=True, fmt='d', cmap='Blues', ax=axes[1],
+            xticklabels=['Pred Normal', 'Pred Fraude'],
+            yticklabels=['Real Normal', 'Real Fraude'])
+axes[1].set_title(f'Matriz de Confusão: {melhor_modelo_nome}')
+
+plt.tight_layout()
+plt.show()
+Célula 6: Ajuste de Threshold (Equilíbrio Precision vs Recall)
+O limiar padrão de 0.5 nem sempre é o ideal para fraude. Em muitos negócios, vale a pena baixar o threshold (para pegar mais fraudes) ou subir (para evitar bloquear cartões de clientes legítimos).
+
+Python
+y_proba_best = probabilidades[melhor_modelo_nome]
+precision, recall, thresholds = precision_recall_curve(y_test, y_proba_best)
+
+# Calculando F1 para cada threshold
+f1_scores = 2 * (precision * recall) / (precision + recall + 1e-10)
+best_idx = np.argmax(f1_scores)
+best_threshold = thresholds[best_idx]
+
+print(f"Melhor Threshold para maximizar o F1 ({melhor_modelo_nome}): {best_threshold:.3f}")
+y_pred_ajustado = (y_proba_best >= best_threshold).astype(int)
+
+print("\nRelatório de Classificação com Threshold Otimizado:")
+print(classification_report(y_test, y_pred_ajustado, target_names=['Normal (0)', 'Fraude (1)']))
+Célula 7: Explicabilidade com SHAP (O que levou a transação a ser fraude?)
+Aqui usamos SHAP para explicar tanto o comportamento global (quais variáveis V1..V28, Amount ou Time mais pesam no modelo) quanto local (por que uma transação específica foi marcada como fraude).
+
+Python
+# Seleciona o XGBoost (TreeExplainer é extremamente rápido em modelos de árvore)
+modelo_shap = modelos["XGBoost (Weighted)"]
+explainer = shap.TreeExplainer(modelo_shap)
+
+# Calculando valores SHAP em uma amostra do teste + todas as fraudes reais do teste
+idx_fraudes = X_test[y_test == 1].index
+idx_normais = X_test[y_test == 0].sample(1000, random_state=42).index
+X_shap = X_test.loc[idx_fraudes.union(idx_normais)]
+
+shap_values = explainer(X_shap)
+
+# 1. Visão Global: Quais variáveis mais empurram a decisão para Fraude?
+plt.title("Importância Global das Variáveis (SHAP Summary)")
+shap.summary_plot(shap_values, X_shap, max_display=12)
+
+# 2. Visão Local: Explicando UMA fraude específica detectada pelo modelo
+transacao_fraude_idx = idx_fraudes[0]
+pos_na_amostra = X_shap.index.get_loc(transacao_fraude_idx)
+
+prob_fraude = modelo_shap.predict_proba(X_test.loc[[transacao_fraude_idx]])[0, 1]
+print(f"\nExplicando a transação ID {transacao_fraude_idx} | Probabilidade de Fraude: {prob_fraude:.2%}")
+
+# Gráfico Waterfall mostrando quais features aumentaram (vermelho) ou diminuíram (azul) o risco
+shap.plots.waterfall(shap_values[pos_na_amostra], max_display=12)
